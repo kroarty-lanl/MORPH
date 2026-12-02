@@ -26,13 +26,13 @@ class ViT3DRegression(nn.Module):
                  model_size = 'Ti',
                  activated_ar1k = False):
         super().__init__()
-        
+
         # patch_size to be int or tuple
         if isinstance(patch_size, (tuple, list)):
             pD, pH, pW = patch_size
         else:
             pD = pH = pW = patch_size
-               
+
         self.patch_size = (pD, pH, pW)
         self.max_ar      = max_ar
         self.max_components  = max_components
@@ -40,7 +40,7 @@ class ViT3DRegression(nn.Module):
         self.max_fields = max_fields
         max_patch_vol = pW**3
         max_decoder_out_ch = max_fields * max_components * max_patch_vol
-        
+
         # Patch embedding on conv layers
         self.patch_embedding = HybridPatchEmbedding3D(patch_size=self.patch_size,
                                max_components = max_components, conv_filter=conv_filter,
@@ -49,14 +49,14 @@ class ViT3DRegression(nn.Module):
         # Positional embedding (time slices, spatial linear interpolation)
         if model_size == 'L' and max_ar > 1:
             self.pos_encoding = PositionalEncoding_STBilinear(max_ar = self.max_ar,
-                                max_patches = self.max_patches, dim = dim, 
+                                max_patches = self.max_patches, dim = dim,
                                 emb_dropout = emb_dropout)
-        
+
         else:
             self.pos_encoding = PositionalEncoding_SLin_TSlice(max_ar = self.max_ar,
-                                max_patches = self.max_patches, dim = dim, 
+                                max_patches = self.max_patches, dim = dim,
                                 emb_dropout = emb_dropout)
-            
+
         self.dropout   = nn.Dropout(emb_dropout)
 
         # Transformer backbone with correct grid
@@ -66,13 +66,13 @@ class ViT3DRegression(nn.Module):
                                                lora_r_mlp = lora_r_mlp, # PRETRAIN: keep 0 (dormant)
                                                lora_alpha = lora_alpha, # PRETRAIN: keep None
                                                lora_p = lora_p,         # PRETRAIN: dropout
-                                               activated_ar1k = activated_ar1k)         
+                                               activated_ar1k = activated_ar1k)
                                   for _ in range(depth)
                                   ])
-        
+
         # Decoder back to fields*components*patch_vol
         self.decoder = SimpleDecoder(dim, max_decoder_out_ch)
-    
+
     def get_patch_info(self, volume):
         D, H, W = volume
         (pD, pH, pW) = self.patch_size
@@ -82,24 +82,24 @@ class ViT3DRegression(nn.Module):
         pH = 1 if H == 1 else pH
         pW = 1 if W == 1 else pW
         patch_sizes = (pD, pH, pW)
-        
+
         # ensure divisibility per axis
         assert D % pD == 0 and H % pH == 0 and W % pW == 0, \
                "Each axis must be divisible by its patch_size"
-               
+
         D_patches = D // pD
         H_patches = H // pH
         W_patches = W // pW
         n_patches = (D_patches, H_patches, W_patches)
         return patch_sizes, n_patches
-        
+
     def forward(self, vol):
         # vol: (B, t, F, C, D, H, W)
         B, t, F, C, D, H, W = vol.shape
         #print(f"[ViT] input vol shape: {vol.shape}")
-        
+
         #assert C == self.components, "expected C equal to your model’s components"
-        
+
         # 1) patch-embed → (B, t, n, dim)
         x = self.patch_embedding(vol)
         enc = x # save encoder output
@@ -119,7 +119,7 @@ class ViT3DRegression(nn.Module):
             x = blk(x, grid_size)
         z = x   # save transformer output
         # print(f"[ViT] after transformer: {x.shape}")
-        
+
         # 4) decode → (B, t, n, out_ch*patch³)
         x = self.decoder(x, F, C, patch_vol)
         # print(f"[ViT] after decoder: {x.shape}")
@@ -133,6 +133,6 @@ class ViT3DRegression(nn.Module):
 
         x_last = custom_unpatchify_3d(x_last, D, H, W, pD, pH, pW)
         x_last = x_last.view(b, F, C, D, H, W)
-        
+
         # print(f"[ViT] Final shape: {x_last.shape}")
         return enc, z, x_last

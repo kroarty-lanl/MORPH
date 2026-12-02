@@ -1,5 +1,40 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+def _pad_channel(t, dim, target):
+    cur = t.shape[dim]
+    if cur >= target:
+        return t
+    pad_shape = list(t.shape)
+    pad_shape[dim] = target - cur
+    return torch.cat([t, t.new_zeros(pad_shape)], dim=dim)
+
+def _padded_conv3d(x, conv, tile=32, keep_padded=False):
+    # Conv3d channel counts (e.g. conv_filter/hidden_dim=8 for the Ti
+    # model) become a tiled dimension once lowered on Tenstorrent, which
+    # trips tilize when < 32. Pad in/out channels to the tile width with
+    # zero channels/weight rows for this op only — the stored Conv3d
+    # weight/bias (and hence checkpoint shapes) are untouched.
+    #
+    # keep_padded=True skips slicing the output back down to out_ch,
+    # leaving it zero-padded to the tile width. Real output channels only
+    # depend on real input channels (the extra input channels and the
+    # extra weight rows/cols are all zero), so chaining padded tensors
+    # across consecutive conv layers without slicing in between is exact
+    # — and it avoids XLA fusing the slice-then-repad into a boolean
+    # select/pad pattern that the HLO->MHLO converter chokes on.
+    out_ch, in_ch = conv.weight.shape[0], conv.weight.shape[1]
+    out_p = ((out_ch + tile - 1) // tile) * tile
+    in_p = ((in_ch + tile - 1) // tile) * tile
+    if out_p == out_ch and in_p == in_ch:
+        return conv(x)
+    w = _pad_channel(_pad_channel(conv.weight, 0, out_p), 1, in_p)
+    b = _pad_channel(conv.bias, 0, out_p) if conv.bias is not None else None
+    x = _pad_channel(x, 1, in_p)
+    y = F.conv3d(x, w, b, stride=conv.stride, padding=conv.padding,
+                 dilation=conv.dilation, groups=conv.groups)
+    return y if keep_padded else y[:, :out_ch]
 
 class ConvOperator(nn.Module):
     def __init__(self, max_in_ch, conv_filter, hidden_dim=8):
@@ -53,9 +88,18 @@ class ConvOperator(nn.Module):
             # resulting shape is (B*t*F, max_in_ch, D, H, W)
             x = torch.cat([x, pad], dim=1)
 
-        # project down to hidden_dim with 1×1×1 conv
-        x = self.input_proj(x)
-
-        # run through the doubling conv stack
-        x = self.conv_stack(x)
-        return x
+        # project down to hidden_dim with 1×1×1 conv; keep the result
+        # zero-padded to the tile width the whole way through the stack
+        # (including through LeakyReLU, since leaky_relu(0) == 0) so
+        # nothing ever needs to slice-then-repad mid-stack — that round
+        # trip is what XLA was fusing into a boolean select/pad(pred)
+        # pattern the HLO->MHLO converter chokes on. Slice back to the
+        # real conv_filter channel count exactly once, after the stack.
+        x = _padded_conv3d(x, self.input_proj, keep_padded=True)
+        for layer in self.conv_stack:
+            if isinstance(layer, nn.Conv3d):
+                x = _padded_conv3d(x, layer, keep_padded=True)
+            else:
+                x = layer(x)
+        conv_filter = self.conv_stack[-2].weight.shape[0]
+        return x[:, :conv_filter]

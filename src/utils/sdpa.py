@@ -29,7 +29,9 @@ class ScaledDotProductAttention(nn.Module):
             else:
                 scores = scores + attn_mask.to(dtype=scores.dtype, device=scores.device)
 
-        scores = scores - scores.max(dim=-1, keepdim=True).values  # stable softmax
+        # amax (not .max().values) avoids a tuple-valued (value+argmax-index)
+        # reduce, which XLA's HLO->MHLO converter fails on.
+        scores = scores - scores.amax(dim=-1, keepdim=True)  # stable softmax
         attn = torch.softmax(scores, dim=-1)
         attn = F.dropout(attn, p=self.dropout if self.training else 0.0, training=self.training)
 

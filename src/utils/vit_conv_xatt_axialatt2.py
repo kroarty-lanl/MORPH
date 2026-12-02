@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 from src.utils.embedding_conv_patch_xatt_project import HybridPatchEmbedding3D
+from src.utils.patchify_3d import custom_unpatchify_3d
 from src.utils.positional_encoding_spatiotemporal_li_slice import PositionalEncoding_SLin_TSlice
 from src.utils.positional_encoding_spatiotemporal_bilinear import PositionalEncoding_STBilinear
 from src.utils.transformer_encoder_axialattention_3dspacetime_lora import EncoderBlock
@@ -129,18 +130,8 @@ class ViT3DRegression(nn.Module):
                 f"expected {F*C*patch_vol}, got {cpd}"
 
         x_last = x[:, -1, :, :]
-        
-        # (b, n, fields, components, pD, pH, pW)
-        x_last = x_last.view(b, n, F, C, pD, pH, pW)
-        
-        # reshape to patch grid
-        x_last = x_last.reshape(b, D_patches, H_patches, W_patches, F, C, pD, pH, pW)
-        #print(f"[ViT] Reshape to patch grid: {x_last.shape}")
-        
-        # reorder to (B, fields, components, D_p, p, H_p, p, W_p, p)
-        x_last = x_last.permute(0, 4, 5, 1, 6, 2, 7, 3, 8).contiguous()
-        
-        # final reshape to (B, fields, components, D, H, W)
+
+        x_last = custom_unpatchify_3d(x_last, D, H, W, pD, pH, pW)
         x_last = x_last.view(b, F, C, D, H, W)
         
         # print(f"[ViT] Final shape: {x_last.shape}")

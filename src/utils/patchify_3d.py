@@ -1,3 +1,32 @@
+import torch
+
+_patch_index_cache = {}
+
+def _get_patch_index(D, H, W, pz, py, px, device):
+    key = (D, H, W, pz, py, px, device)
+    cached = _patch_index_cache.get(key)
+    if cached is not None:
+        return cached
+
+    nz, ny, nx = D // pz, H // py, W // px
+    iz = torch.arange(nz); iy = torch.arange(ny); ix = torch.arange(nx)
+    oz = torch.arange(pz); oy = torch.arange(py); ox = torch.arange(px)
+
+    z = (iz[:, None, None, None, None, None] * pz + oz[None, None, None, :, None, None])
+    y = (iy[None, :, None, None, None, None] * py + oy[None, None, None, None, :, None])
+    x = (ix[None, None, :, None, None, None] * px + ox[None, None, None, None, None, :])
+
+    flat = (z * H + y) * W + x
+    idx_cpu = flat.reshape(-1).contiguous()
+    inv_idx_cpu = torch.argsort(idx_cpu)
+
+    idx = idx_cpu.to(device)
+    inv_idx = inv_idx_cpu.to(device)
+
+    _patch_index_cache[key] = (idx, inv_idx)
+    return idx, inv_idx
+
+
 def custom_patchify_3d(x, patch_size):
     """
     Flexible 3D patch extraction with debug prints:
@@ -25,16 +54,26 @@ def custom_patchify_3d(x, patch_size):
     nz, ny, nx = D // pz, H // py, W // px
     assert D % pz == 0 and H % py == 0 and W % px == 0, \
            f"Dimensions {(D,H,W)} must be divisible by patches {(pz,py,px)}"
-    # print(f"[patchify] number of patches: nz={nz}, ny={ny}, nx={nx} (total={nz*ny*nx})")
 
-    # ——— 4) reshape into patches ———
-    x = x.reshape(B, C, nz, pz, ny, py, nx, px)
-    # print(f"[patchify] after reshape:     {x.shape}  (B,C,nz,pz,ny,py,nx,px)")
+    n_patches = nz * ny * nx
+    patch_vol = pz * py * px
+    idx, _ = _get_patch_index(D, H, W, pz, py, px, x.device)
+    x = x.reshape(B, C, D * H * W)
+    x = x.index_select(dim=2, index=idx)
+    x = x.reshape(B, C, n_patches, patch_vol)
+    x = x.permute(0, 2, 1, 3)
+    x = x.reshape(B, n_patches, C * patch_vol)
+    return x
 
-    x = x.permute(0, 2, 4, 6, 1, 3, 5, 7)
-    # print(f"[patchify] after permute:     {x.shape}  (B,nz,ny,nx,C,pz,py,px)")
 
-    x = x.reshape(B, nz * ny * nx, C * pz * py * px)
-    # print(f"[patchify] final output shape: {x.shape}  (B, num_patches, patch_vol * C)")
-
+def custom_unpatchify_3d(x, D, H, W, pz, py, px):
+    B, n_patches, feat = x.shape
+    patch_vol = pz * py * px
+    C = feat // patch_vol
+    _, inv_idx = _get_patch_index(D, H, W, pz, py, px, x.device)
+    x = x.reshape(B, n_patches, C, patch_vol)
+    x = x.permute(0, 2, 1, 3)
+    x = x.reshape(B, C, n_patches * patch_vol)
+    x = x.index_select(dim=2, index=inv_idx)
+    x = x.reshape(B, C, D, H, W)
     return x

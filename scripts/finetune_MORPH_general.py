@@ -17,6 +17,13 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 os.environ["MPLBACKEND"] = "Agg"      # safest: force non-GUI backend
 matplotlib.use("Agg")                 # belt-and-suspenders
 
+import torch_xla
+import torch_xla.runtime as xr
+import torch_xla.core.xla_model as xm
+xr.set_device_type("TT")
+xr.use_spmd()
+device = xm.xla_device()
+
 # Add project root to Python path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(current_dir, '..'))
@@ -118,7 +125,6 @@ args = parser.parse_args()
 devices = DeviceManager.list_devices()
 filters, dim, heads, depth, mlp_dim = MORPH_MODELS[args.model_size]
 dropout, emb_dropout = args.tf_reg
-device = devices[args.device_idx] if devices else 'cpu'
 
 # +++ default paths +++
 savepath_results = os.path.join(project_root, "experiments", "results", "test")
@@ -273,7 +279,7 @@ ft_model = ViT3DRegression(
     lora_r_mlp=args.rank_lora_mlp,              # <— rank of A and B in the MLP module
     lora_alpha=None,                            # defaults to 2*rank inside LoRA
     lora_p=args.lora_p                          # dropout on LoRA path
-).to(device)
+)
 
 # print('Model architecture:', ft_model)
 num_params_model = sum(p.numel() for p in ft_model.parameters()) / 1e6
@@ -327,7 +333,7 @@ if args.ckpt_from == 'FM':
     else:
         checkpoint = args.checkpoint
     checkpoint_path = os.path.join(savepath_model, f'{args.model_choice}', checkpoint)
-    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    ckpt = torch.load(checkpoint_path, map_location=torch.device("cpu"), weights_only=True)
     state_dict = ckpt["model_state_dict"]
     
     # pick the real model if wrapped
@@ -381,11 +387,19 @@ train_losses, val_losses = [], []
 best_val_loss = float('inf')
 epochs_no_improve = 0
 ep_st = time.time()
-for epoch in range(start_epoch, args.n_epochs):            
+
+ft_model = torch.compile(ft_model, backend="tt")
+for epoch in range(start_epoch, args.n_epochs):
+    torch_xla.sync(wait=True)
+    print("Pre train")
     tr_loss = Trainer.train_singlestep(ft_model, ft_tr_loader, criterion, optimizer, device,
                                        epoch, scheduler, model_path, 
                                        args.save_batch_ckpt, args.save_batch_freq)
+    torch_xla.sync(wait=True)
+    print("Post train")
     vl_loss = Trainer.validate_singlestep(ft_model, ft_va_loader, criterion, device)
+    torch_xla.sync(wait=True)
+    print("Post validate")
 
     train_losses.append(tr_loss)
     val_losses.append(vl_loss)
@@ -444,7 +458,9 @@ out_all, tar_all = [],[]
 with torch.no_grad():
     for inp, tar in tqdm(ft_te_loader):
         inp = inp.to(device)
+        torch_xla.sync(wait=True)
         _,_, out = ft_model(inp)
+        torch_xla.sync(wait=True)
         out_all.append(out.detach().cpu())
         tar_all.append(tar)
 out_all = torch.concat(out_all, dim = 0)

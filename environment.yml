@@ -17,4 +17,4 @@ dependencies:
     - ipynbname
     - huggingface_hub
     - --extra-index-url https://pypi.eng.aws.tenstorrent.com/
-    - pjrt-plugin-tt
+    - pjrt-plugin-tt>=1.4.0
